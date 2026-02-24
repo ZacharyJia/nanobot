@@ -25,6 +25,8 @@ class SubagentManager:
     to handle specific tasks. They share the same LLM provider but have
     isolated context and a focused system prompt.
     """
+
+    EXECUTOR_PAUSE_MARKER = "[EXECUTOR_PAUSE]"
     
     def __init__(
         self,
@@ -49,6 +51,23 @@ class SubagentManager:
         self.exec_config = exec_config or ExecToolConfig()
         self.restrict_to_workspace = restrict_to_workspace
         self._running_tasks: dict[str, asyncio.Task[None]] = {}
+
+    def _build_tools(self) -> ToolRegistry:
+        """Build an isolated tool registry for a subagent execution."""
+        tools = ToolRegistry()
+        allowed_dir = self.workspace if self.restrict_to_workspace else None
+        tools.register(ReadFileTool(workspace=self.workspace, allowed_dir=allowed_dir))
+        tools.register(WriteFileTool(workspace=self.workspace, allowed_dir=allowed_dir))
+        tools.register(EditFileTool(workspace=self.workspace, allowed_dir=allowed_dir))
+        tools.register(ListDirTool(workspace=self.workspace, allowed_dir=allowed_dir))
+        tools.register(ExecTool(
+            working_dir=str(self.workspace),
+            timeout=self.exec_config.timeout,
+            restrict_to_workspace=self.restrict_to_workspace,
+        ))
+        tools.register(WebSearchTool(api_key=self.brave_api_key))
+        tools.register(WebFetchTool())
+        return tools
     
     async def spawn(
         self,
@@ -88,7 +107,114 @@ class SubagentManager:
         
         logger.info("Spawned subagent [{}]: {}", task_id, display_label)
         return f"Subagent [{display_label}] started (id: {task_id}). I'll notify you when it completes."
-    
+
+    async def execute_inline(
+        self,
+        task: str,
+        label: str | None = None,
+        max_iterations: int = 15,
+        max_tool_calls: int | None = None,
+    ) -> str:
+        """
+        Execute a task with subagent isolation but return result directly.
+
+        This is used by the Manager/Executor project scheduler to run
+        subtasks concurrently without sending separate outbound messages.
+        """
+        task_id = str(uuid.uuid4())[:8]
+        display_label = label or task[:30] + ("..." if len(task) > 30 else "")
+        logger.info("Inline subagent [{}] starting task: {}", task_id, display_label)
+        return await self._execute_task(
+            task_id,
+            task,
+            max_iterations=max_iterations,
+            max_tool_calls=max_tool_calls,
+        )
+
+    async def _execute_task(
+        self,
+        task_id: str,
+        task: str,
+        max_iterations: int = 15,
+        max_tool_calls: int | None = None,
+    ) -> str:
+        """Core subagent loop: execute task and return final text result."""
+        tools = self._build_tools()
+        system_prompt = self._build_subagent_prompt(task)
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": task},
+        ]
+
+        iteration = 0
+        final_result: str | None = None
+        tools_used = 0
+
+        while iteration < max_iterations:
+            iteration += 1
+            response = await self.provider.chat(
+                messages=messages,
+                tools=tools.get_definitions(),
+                model=self.model,
+                temperature=self.temperature,
+                max_tokens=self.max_tokens,
+            )
+
+            if response.has_tool_calls:
+                tool_calls_to_run = response.tool_calls
+                if max_tool_calls is not None:
+                    remaining = max_tool_calls - tools_used
+                    if remaining <= 0:
+                        return (
+                            f"{self.EXECUTOR_PAUSE_MARKER} Tool-call budget reached ({max_tool_calls}). "
+                            "Update notebook with latest progress and decide whether to continue."
+                        )
+                    tool_calls_to_run = response.tool_calls[:remaining]
+                    truncated = len(tool_calls_to_run) < len(response.tool_calls)
+                else:
+                    truncated = False
+
+                tool_call_dicts = [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                        },
+                    }
+                    for tc in tool_calls_to_run
+                ]
+                messages.append({
+                    "role": "assistant",
+                    "content": response.content or "",
+                    "tool_calls": tool_call_dicts,
+                })
+
+                for tool_call in tool_calls_to_run:
+                    args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
+                    logger.debug("Subagent [{}] executing: {} with arguments: {}", task_id, tool_call.name, args_str)
+                    result = await tools.execute(tool_call.name, tool_call.arguments)
+                    tools_used += 1
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "name": tool_call.name,
+                        "content": result,
+                    })
+                if truncated:
+                    return (
+                        f"{self.EXECUTOR_PAUSE_MARKER} Tool-call budget reached ({max_tool_calls}). "
+                        "Update notebook with latest progress and decide whether to continue."
+                    )
+            else:
+                final_result = response.content
+                break
+
+        if final_result is None:
+            return "Task completed but no final response was generated."
+        return final_result
+
     async def _run_subagent(
         self,
         task_id: str,
@@ -100,81 +226,7 @@ class SubagentManager:
         logger.info("Subagent [{}] starting task: {}", task_id, label)
         
         try:
-            # Build subagent tools (no message tool, no spawn tool)
-            tools = ToolRegistry()
-            allowed_dir = self.workspace if self.restrict_to_workspace else None
-            tools.register(ReadFileTool(workspace=self.workspace, allowed_dir=allowed_dir))
-            tools.register(WriteFileTool(workspace=self.workspace, allowed_dir=allowed_dir))
-            tools.register(EditFileTool(workspace=self.workspace, allowed_dir=allowed_dir))
-            tools.register(ListDirTool(workspace=self.workspace, allowed_dir=allowed_dir))
-            tools.register(ExecTool(
-                working_dir=str(self.workspace),
-                timeout=self.exec_config.timeout,
-                restrict_to_workspace=self.restrict_to_workspace,
-            ))
-            tools.register(WebSearchTool(api_key=self.brave_api_key))
-            tools.register(WebFetchTool())
-            
-            # Build messages with subagent-specific prompt
-            system_prompt = self._build_subagent_prompt(task)
-            messages: list[dict[str, Any]] = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": task},
-            ]
-            
-            # Run agent loop (limited iterations)
-            max_iterations = 15
-            iteration = 0
-            final_result: str | None = None
-            
-            while iteration < max_iterations:
-                iteration += 1
-                
-                response = await self.provider.chat(
-                    messages=messages,
-                    tools=tools.get_definitions(),
-                    model=self.model,
-                    temperature=self.temperature,
-                    max_tokens=self.max_tokens,
-                )
-                
-                if response.has_tool_calls:
-                    # Add assistant message with tool calls
-                    tool_call_dicts = [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.name,
-                                "arguments": json.dumps(tc.arguments, ensure_ascii=False),
-                            },
-                        }
-                        for tc in response.tool_calls
-                    ]
-                    messages.append({
-                        "role": "assistant",
-                        "content": response.content or "",
-                        "tool_calls": tool_call_dicts,
-                    })
-                    
-                    # Execute tools
-                    for tool_call in response.tool_calls:
-                        args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
-                        logger.debug("Subagent [{}] executing: {} with arguments: {}", task_id, tool_call.name, args_str)
-                        result = await tools.execute(tool_call.name, tool_call.arguments)
-                        messages.append({
-                            "role": "tool",
-                            "tool_call_id": tool_call.id,
-                            "name": tool_call.name,
-                            "content": result,
-                        })
-                else:
-                    final_result = response.content
-                    break
-            
-            if final_result is None:
-                final_result = "Task completed but no final response was generated."
-            
+            final_result = await self._execute_task(task_id, task, max_iterations=15)
             logger.info("Subagent [{}] completed successfully", task_id)
             await self._announce_result(task_id, label, task, final_result, origin, "ok")
             
